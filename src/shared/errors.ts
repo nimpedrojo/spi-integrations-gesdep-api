@@ -28,3 +28,9 @@ export class ParsingError extends AppError {
     super(message, 422, context);
   }
 }
+
+export class MatchPreviewError extends AppError {
+  constructor(public readonly code: string, message: string, statusCode: number) {
+    super(message, statusCode);
+  }
+}

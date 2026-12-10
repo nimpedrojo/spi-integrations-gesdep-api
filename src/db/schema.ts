@@ -1,6 +1,16 @@
 import { db } from './knex.js';
 
 export const ensureDatabaseSchema = async () => {
+  if (!await db.schema.hasTable('match_stats_confirmations')) {
+    await db.raw(`CREATE TABLE IF NOT EXISTS match_stats_confirmations (
+      preview_id CHAR(36) PRIMARY KEY,
+      owner_hash CHAR(64) NOT NULL,
+      confirmation_key CHAR(64) UNIQUE,
+      snapshot_json JSON NOT NULL,
+      progress_json JSON
+    ) ENGINE=InnoDB`);
+  }
+
   const hasTeams = await db.schema.hasTable('teams');
   if (!hasTeams) {
     await db.schema.createTable('teams', (table) => {

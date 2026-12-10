@@ -12,6 +12,7 @@ import { registerPlayersRoute, RegisterPlayersRouteDeps } from './routes/players
 import { registerTeamWorkStatsRoute, RegisterTeamWorkStatsRouteDeps } from './routes/teamWorkStats.js';
 import { registerTeamMatchStatsRoute, RegisterTeamMatchStatsRouteDeps } from './routes/teamMatchStats.js';
 import { registerTeamMatchesRoute, RegisterTeamMatchesRouteDeps } from './routes/teamMatches.js';
+import { registerMatchStatsPreviewRoute, RegisterMatchStatsPreviewRouteDeps } from './routes/matchStatsPreview.js';
 import { ensureDatabaseSchema } from '../db/schema.js';
 import { authPlugin } from './auth.js';
 
@@ -21,6 +22,7 @@ export interface BuildServerDeps {
   teamWorkStatsRoute?: RegisterTeamWorkStatsRouteDeps;
   teamMatchStatsRoute?: RegisterTeamMatchStatsRouteDeps;
   teamMatchesRoute?: RegisterTeamMatchesRouteDeps;
+  matchStatsPreviewRoute?: RegisterMatchStatsPreviewRouteDeps;
 }
 
 export const buildServer = (deps: BuildServerDeps = {}) => {
@@ -95,6 +97,7 @@ export const buildServer = (deps: BuildServerDeps = {}) => {
     registerTeamWorkStatsRoute(app, deps.teamWorkStatsRoute);
     registerTeamMatchStatsRoute(app, deps.teamMatchStatsRoute);
     registerTeamMatchesRoute(app, deps.teamMatchesRoute);
+    registerMatchStatsPreviewRoute(app, deps.matchStatsPreviewRoute);
   });
 
   app.setErrorHandler((err, _req, reply) => {

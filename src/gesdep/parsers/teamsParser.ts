@@ -36,7 +36,7 @@ const extractPlayerDetailPathFromOnClick = (value?: string | null) => {
   return match?.[1] ?? null;
 };
 
-const extractSeason = (value: string | null) => {
+export const extractSeason = (value: string | null) => {
   if (!value) {
     return null;
   }

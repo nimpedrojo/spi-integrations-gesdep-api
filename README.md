@@ -110,6 +110,7 @@ GET /teams/extended
 GET /teams/:teamId/work-stats?from=YYYY-MM-DD&to=YYYY-MM-DD
 GET /teams/:teamId/matches?competition=all|league|cup|friendly|tournament&result=all|won|drawn|lost
 GET /teams/:teamId/matches/stats?competition=all|league|cup|friendly|tournament&result=all|won|drawn|lost
+POST /teams/:teamId/matches/:matchId/stats/preview
 GET /players/:id
 GET /docs
 GET /docs/json
@@ -122,6 +123,7 @@ Autenticacion:
 - `GET /teams/:teamId/work-stats?from=YYYY-MM-DD&to=YYYY-MM-DD`
 - `GET /teams/:teamId/matches?competition=all|league|cup|friendly|tournament&result=all|won|drawn|lost`
 - `GET /teams/:teamId/matches/stats?competition=all|league|cup|friendly|tournament&result=all|won|drawn|lost`
+- `POST /teams/:teamId/matches/:matchId/stats/preview`
 - `GET /players/:id`
 
 Ejemplo:
@@ -259,6 +261,88 @@ Flujo batch diario para partidos:
 1. Al ejecutar `npm run sync:gesdep`, por cada equipo se consulta `frmpartidos.aspx`
 2. Se guardan snapshots agregados por combinación `competition/result` en `team_match_stat_snapshots`
 3. Los filtros por competición y resultado se resuelven después desde MySQL sin volver a Gesdep
+
+## Vista previa de SoccerTag Match Replay
+
+`POST /teams/:teamId/matches/:matchId/stats/preview` recibe un JSON con Bearer JWT y devuelve una comparación de solo lectura. Resuelve el `idp` en el listado en vivo y comprueba el equipo y la temporada de la ficha. `season` usa la etiqueta que devuelve Gesdep. El `matchId` de la URL corresponde a Gesdep y `source.matchId` identifica el partido de SoccerTag.
+
+`confirmedMapping` recoge una vinculación que el consumidor ya ha confirmado para ese equipo y temporada. Incluye el `idjug` de la ficha y el identificador de deportista del editor de alineación, `editorPlayerId`. El middleware comprueba el alcance y exige una fila única para ese identificador en el partido. La vinculación viaja en la solicitud en esta fase. Si falta, `hint.name` y `hint.shirtNumber` solo aportan candidatos para confirmar. La respuesta identifica los casos `confirmationRequired`, `scopeMismatch`, `ambiguous` y `absent` por jugador.
+
+| `state` | Interpretación |
+| --- | --- |
+| `confirmed` | Valor completo, incluido `0`. Puede entrar en `proposed`. |
+| `minimumObserved` | Parte atribuida de un conteo incompleto. Se muestra y se conserva el valor actual. |
+| `unknown` | El origen indica que falta el dato. |
+| `omitted` | El campo queda fuera de la propuesta. Puede omitirse su clave. |
+
+`source.unattributed` informa cuántos goles, amarillas o rojas del equipo propio carecen de atribución. Un conteo individual `confirmed` para esa estadística pasa a `minimumObserved` si hay eventos sin atribuir. Replay debe marcar como desconocidos los minutos que su cronología no permita reconstruir. La vista previa conserva `playedMs`; solo propone minutos cuando son enteros exactos y caben en el control de Gesdep. Un valor actual vacío se refleja como `null`. Si una fila no se resolvió, sus campos también muestran `current: null` y la causa aparece en `resolution`. Si el control tiene texto no reconocido, la vista previa conserva el texto y deja ese campo pendiente.
+
+Solicitud de ejemplo para `/teams/equipo-demo/matches/partido-demo/stats/preview`:
+
+```json
+{
+  "source": {"matchId": "replay-demo", "revision": 3, "unattributed": {"yellowCards": 1}},
+  "season": "2026-27",
+  "players": [{
+    "playerId": "replay-p1",
+    "confirmedMapping": {"teamId": "equipo-demo", "season": "2026-27", "idjug": "ficha-demo", "editorPlayerId": "51"},
+    "stats": {
+      "playedMs": {"state": "confirmed", "value": 1872000},
+      "goals": {"state": "confirmed", "value": 0},
+      "yellowCards": {"state": "minimumObserved", "value": 1}
+    }
+  }]
+}
+```
+
+Respuesta de ejemplo:
+
+```json
+{
+  "previewId": "4aba6c65-72d5-40f3-b73f-392a4e406764",
+  "source": {"matchId": "replay-demo", "revision": 3, "unattributed": {"yellowCards": 1}},
+  "target": {"teamId": "equipo-demo", "matchId": "partido-demo", "season": "2026-27"},
+  "players": [{
+    "playerId": "replay-p1",
+    "resolution": "matched",
+    "playedMs": 1872000,
+    "gesdepPlayer": {"idjug": "ficha-demo", "editorPlayerId": "51"},
+    "fields": {
+      "minutes": {"current": 25, "soccerTag": {"state": "confirmed", "value": 1872000}, "eligible": false, "reason": "fractionalMinutes"},
+      "goals": {"current": 1, "soccerTag": {"state": "confirmed", "value": 0}, "eligible": true},
+      "yellowCards": {"current": 2, "soccerTag": {"state": "minimumObserved", "value": 1}, "eligible": false, "reason": "minimumObserved"},
+      "redCards": {"current": null, "soccerTag": {"state": "omitted"}, "eligible": false, "reason": "omitted"}
+    },
+    "proposed": {"goals": 0}
+  }]
+}
+```
+
+La respuesta es `422 SYNTHETIC_MATCH_ID` para una clave derivada, `404 MATCH_NOT_FOUND` si el `idp` no figura en el ámbito consultado y `409 AMBIGUOUS_MATCH` si identifica más de una fila. Una discrepancia de equipo o temporada devuelve `409 MATCH_SCOPE_MISMATCH`. Un equipo ausente o ambiguo se identifica con `404 TEAM_NOT_FOUND` o `409 AMBIGUOUS_TEAM`.
+
+### Confirmación de estadísticas en Gesdep
+
+`POST /teams/:teamId/matches/:matchId/stats/confirm` requiere Bearer JWT, el `previewId` devuelto por la vista previa y una cabecera `Idempotency-Key` única por usuario y operación. La propuesta queda ligada al usuario, equipo, partido, temporada y revisión de SoccerTag. Para confirmar una revisión posterior, genera otra vista previa.
+
+```bash
+curl --silent --show-error --include \
+  --request POST "$BASE_URL/teams/$TEAM_ID/matches/$MATCH_ID/stats/confirm" \
+  --header "Authorization: Bearer $TOKEN" \
+  --header "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  --header 'Content-Type: application/json' \
+  --data "{\"previewId\":\"$PREVIEW_ID\"}"
+```
+
+La operación relee la alineación, compara los valores con la vista previa, pulsa **Guardar y salir** en el editor individual y reabre el partido desde el listado para verificar lo aplicado. Solo se rellenan los controles de `proposed`. La vista previa se conserva en MySQL junto con el estado de cada campo. El servicio serializa las confirmaciones por partido entre instancias que comparten MySQL.
+
+| Respuesta | Resultado |
+| --- | --- |
+| `200 verified` | Todos los valores propuestos quedaron verificados. Repetir la solicitud devuelve el resultado registrado. |
+| `202 pending` | Quedan campos por aplicar. Reintenta con el mismo `previewId` y la misma `Idempotency-Key`. |
+| `202 pendingVerification` | Algún guardado quedó sin poder verificarse. El reintento relee Gesdep antes de aplicar cambios. |
+| `409 conflict` | La respuesta separa los campos verificados, pendientes y en conflicto. Genera una nueva vista previa con otra clave. |
+| `409 MATCH_CONFIRMATION_BUSY` | Ya hay una confirmación activa para el partido. Reintenta con la misma clave. |
+| `409 IDEMPOTENCY_CONFLICT` | La clave ya está vinculada a otra vista previa o la vista previa ya está vinculada a otra clave. |
 
 ## Despliegue en producción
 ### Suposiciones

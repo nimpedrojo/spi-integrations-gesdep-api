@@ -56,5 +56,18 @@ export const selectors = {
     summary: '#ctl00_ContentPlaceHolder1_lblEstadisticas',
     list: '#ctl00_ContentPlaceHolder1_lblLista',
     chart: '#container'
+  },
+  matchDetail: {
+    path: '/v3/forms/competitions/frmpartidomtn.aspx',
+    alignment: '#ctl00_ContentPlaceHolder1_lblAlineacion',
+    alignmentPanel: '#ctl00_ContentPlaceHolder1_pnlManteni',
+    editor: '#modalAli',
+    saveAndExit: '#ctl00_ContentPlaceHolder1_btnAliGuarda',
+    validationMessage: '#modalAli :is([role="alert"], .alert-danger, .field-validation-error, .invalid-feedback, [id*="validator" i]):visible, .validation-summary-errors:visible',
+    player: '#ctl00_ContentPlaceHolder1_cmbJugadores',
+    minutes: '#ctl00_ContentPlaceHolder1_txtMinutos',
+    goals: '#ctl00_ContentPlaceHolder1_txtGoles',
+    yellowCards: '#ctl00_ContentPlaceHolder1_txtTAma',
+    redCards: '#ctl00_ContentPlaceHolder1_txtRojas'
   }
 };
