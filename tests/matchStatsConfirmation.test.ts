@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildServer } from '../src/api/server.js';
-import type { LockedMatchStatsConfirmations, MatchStatsConfirmationStore, MatchStatsEditor } from '../src/application/confirmMatchStats.js';
-import type { EditableMatchPlayer, MatchStatsConfirmationRecord } from '../src/domain/matchStatsConfirmation.js';
+import type { LiveMatchStatsSession, LockedMatchStatsConfirmations, MatchStatsConfirmationStore } from '../src/application/confirmMatchStats.js';
+import type { EditableMatchPlayer, MatchStatsConfirmationRecord, MatchStatsTarget } from '../src/domain/matchStatsConfirmation.js';
 import type { MatchStatsPreviewRequest } from '../src/domain/matchStatsPreview.js';
 import { MatchPreviewError } from '../src/shared/errors.js';
 import { logger } from '../src/shared/logger.js';
@@ -60,13 +60,17 @@ const setup = async () => {
     editorPlayerId: '51', rowHandler: 'btnSubmitAli_Click(101)', name: 'Jugador de prueba', shirtNumber: '07',
     current: { minutes: 25, goals: 1, yellowCards: 2, redCards: null }
   };
-  const editor = {
-    readLiveMatchAlignment: vi.fn<Parameters<MatchStatsEditor['readLiveMatchAlignment']>, ReturnType<MatchStatsEditor['readLiveMatchAlignment']>>()
-      .mockImplementation(async () => [structuredClone(live)]),
-    readLiveMatchPlayerStats: vi.fn<Parameters<MatchStatsEditor['readLiveMatchPlayerStats']>, ReturnType<MatchStatsEditor['readLiveMatchPlayerStats']>>()
+  const session = {
+    readAlignment: vi.fn(async () => [structuredClone(live)]),
+    readPlayerStats: vi.fn<Parameters<LiveMatchStatsSession['readPlayerStats']>, ReturnType<LiveMatchStatsSession['readPlayerStats']>>()
       .mockImplementation(async () => structuredClone(live.current)),
-    saveLiveMatchPlayerStats: vi.fn<Parameters<MatchStatsEditor['saveLiveMatchPlayerStats']>, ReturnType<MatchStatsEditor['saveLiveMatchPlayerStats']>>()
-      .mockImplementation(async (_target, _player, proposed) => { Object.assign(live.current, proposed); })
+    savePlayerStats: vi.fn<Parameters<LiveMatchStatsSession['savePlayerStats']>, ReturnType<LiveMatchStatsSession['savePlayerStats']>>()
+      .mockImplementation(async (_player, proposed) => { Object.assign(live.current, proposed); })
+  };
+  const editor = {
+    ...session,
+    readLiveMatchAlignment: vi.fn(async () => [structuredClone(live)]),
+    withLiveMatch: async <T>(_target: MatchStatsTarget, operation: (match: LiveMatchStatsSession) => Promise<T>) => operation(session)
   };
   const confirmationStore = memoryStore();
   const start = async () => {
@@ -96,7 +100,7 @@ describe('SoccerTag match stats confirmation', () => {
   it('saves only proposed fields, verifies the values from a new read and replays a completed result', async () => {
     const { editor, live, preview, confirm } = await setup();
     const previewId = await preview();
-    expect(editor.saveLiveMatchPlayerStats).not.toHaveBeenCalled();
+    expect(editor.savePlayerStats).not.toHaveBeenCalled();
 
     const response = await confirm(previewId);
     expect(response.statusCode).toBe(200);
@@ -104,12 +108,13 @@ describe('SoccerTag match stats confirmation', () => {
       { playerId: 'replay-player', field: 'minutes', previous: 25, proposed: 30, observed: 30, status: 'verified' },
       { playerId: 'replay-player', field: 'goals', previous: 1, proposed: 0, observed: 0, status: 'verified' }
     ], conflicts: [] });
-    expect(editor.saveLiveMatchPlayerStats.mock.calls[0][2]).toEqual({ minutes: 30, goals: 0 });
+    expect(editor.savePlayerStats.mock.calls[0][1]).toEqual({ minutes: 30, goals: 0 });
     expect(live.current).toEqual({ minutes: 30, goals: 0, yellowCards: 2, redCards: null });
-    expect(editor.readLiveMatchAlignment).toHaveBeenCalledTimes(2);
-    expect(editor.readLiveMatchPlayerStats).toHaveBeenCalledOnce();
+    expect(editor.readLiveMatchAlignment).toHaveBeenCalledOnce();
+    expect(editor.readAlignment).toHaveBeenCalledOnce();
+    expect(editor.readPlayerStats).toHaveBeenCalledOnce();
     expect((await confirm(previewId)).json()).toEqual(response.json());
-    expect(editor.saveLiveMatchPlayerStats).toHaveBeenCalledOnce();
+    expect(editor.savePlayerStats).toHaveBeenCalledOnce();
   });
 
   it('requires a new preview if a value changed before confirmation, even when it equals the proposal', async () => {
@@ -124,17 +129,17 @@ describe('SoccerTag match stats confirmation', () => {
     ], conflicts: [
       { field: 'minutes', expected: 25, observed: 30 }, { field: 'yellowCards', expected: 2, observed: 3 }
     ] });
-    expect(editor.saveLiveMatchPlayerStats).not.toHaveBeenCalled();
+    expect(editor.savePlayerStats).not.toHaveBeenCalled();
   });
 
   it('persists an uncertain submission and checks it before retrying only the field that is still pending', async () => {
     const { editor, live, preview, confirm, restart } = await setup();
     const previewId = await preview();
-    editor.saveLiveMatchPlayerStats.mockImplementationOnce(async () => {
+    editor.savePlayerStats.mockImplementationOnce(async () => {
       live.current.minutes = 30;
       throw new Error('Simulated postback timeout');
     });
-    editor.readLiveMatchPlayerStats.mockRejectedValueOnce(new Error('Simulated unavailable reread'));
+    editor.readPlayerStats.mockRejectedValueOnce(new Error('Simulated unavailable reread'));
     const first = await confirm(previewId);
     expect(first.statusCode).toBe(202);
     expect(first.json()).toMatchObject({ status: 'pendingVerification', fields: [
@@ -144,8 +149,8 @@ describe('SoccerTag match stats confirmation', () => {
 
     const retry = await confirm(previewId);
     expect(retry.statusCode).toBe(200);
-    expect(editor.saveLiveMatchPlayerStats.mock.calls[1][2]).toEqual({ goals: 0 });
-    expect(editor.readLiveMatchAlignment.mock.invocationCallOrder[2]).toBeLessThan(editor.saveLiveMatchPlayerStats.mock.invocationCallOrder[1]);
+    expect(editor.savePlayerStats.mock.calls[1][1]).toEqual({ goals: 0 });
+    expect(editor.readAlignment.mock.invocationCallOrder[1]).toBeLessThan(editor.savePlayerStats.mock.invocationCallOrder[1]);
     expect(live.current).toEqual({ minutes: 30, goals: 0, yellowCards: 2, redCards: null });
   });
 
@@ -154,7 +159,7 @@ describe('SoccerTag match stats confirmation', () => {
     const previewId = await preview({ ...request, players: [{ ...request.players[0], stats: {
       ...request.players[0].stats, redCards: { state: 'confirmed', value: 1 }
     } }] });
-    editor.saveLiveMatchPlayerStats.mockImplementationOnce(async () => {
+    editor.savePlayerStats.mockImplementationOnce(async () => {
       live.current.minutes = 30;
       live.current.redCards = 2;
     });
@@ -165,7 +170,7 @@ describe('SoccerTag match stats confirmation', () => {
       { field: 'redCards', status: 'conflict', previous: null, observed: 2 }
     ] });
     expect((await confirm(previewId)).json()).toEqual(response.json());
-    expect(editor.saveLiveMatchPlayerStats).toHaveBeenCalledOnce();
+    expect(editor.savePlayerStats).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])('logs a reread of the unchanged value as pending (save exception: %s)', async (saveFailed) => {
@@ -176,7 +181,7 @@ describe('SoccerTag match stats confirmation', () => {
     const previewId = await preview({ ...request, players: [{ ...request.players[0], stats: {
       playedMs: { state: 'confirmed', value: 60000 }
     } }] });
-    editor.saveLiveMatchPlayerStats.mockImplementationOnce(async () => {
+    editor.savePlayerStats.mockImplementationOnce(async () => {
       if (saveFailed) throw new Error('private password and player name');
     });
 
@@ -184,7 +189,7 @@ describe('SoccerTag match stats confirmation', () => {
 
     expect(response.statusCode).toBe(202);
     expect(response.json()).toMatchObject({ status: 'pending', fields: [{ field: 'minutes', observed: 0, status: 'pending' }] });
-    const trace = editor.saveLiveMatchPlayerStats.mock.calls[0][3];
+    const trace = editor.savePlayerStats.mock.calls[0][2];
     expect(trace).toMatchObject({ previewId, attemptId: expect.any(String), playerIndex: 1 });
     expect(info).toHaveBeenCalledWith(expect.objectContaining({ ...trace, stage: 'reread', saveFailed, fields: [
       { field: 'minutes', previous: 0, requested: 1, observed: 0, status: 'pending' }
@@ -200,14 +205,14 @@ describe('SoccerTag match stats confirmation', () => {
   it('requires a new preview when the editor detects a change before issuing the postback', async () => {
     const { editor, preview, confirm } = await setup();
     const previewId = await preview();
-    editor.saveLiveMatchPlayerStats.mockRejectedValueOnce(new MatchPreviewError('ALIGNMENT_CHANGED', 'La alineación cambió', 409));
+    editor.savePlayerStats.mockRejectedValueOnce(new MatchPreviewError('ALIGNMENT_CHANGED', 'La alineación cambió', 409));
 
     const response = await confirm(previewId);
     expect(response.statusCode).toBe(409);
     expect(response.json()).toMatchObject({ status: 'conflict', conflicts: [{ reason: 'playerChangedBeforeSave' }], fields: [
       { field: 'minutes', status: 'pending' }, { field: 'goals', status: 'pending' }
     ] });
-    expect(editor.readLiveMatchPlayerStats).not.toHaveBeenCalled();
+    expect(editor.readPlayerStats).not.toHaveBeenCalled();
   });
 
   it('documents the required JSON body and protects the preview owner and idempotency key', async () => {
@@ -223,10 +228,10 @@ describe('SoccerTag match stats confirmation', () => {
       headers: { authorization: `Bearer ${app.jwt.sign({ sub: 'test' })}`, 'idempotency-key': 'operation-demo' },
       payload: { previewId, proposed: { minutes: 888 } } })).statusCode).toBe(400);
     expect((await confirm(previewId, 'operation-demo', 'other-user')).statusCode).toBe(404);
-    expect(editor.saveLiveMatchPlayerStats).not.toHaveBeenCalled();
+    expect(editor.savePlayerStats).not.toHaveBeenCalled();
     expect((await confirm(previewId)).statusCode).toBe(200);
     expect((await confirm(previewId, 'different-key')).json()).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect((await confirm(await preview())).json()).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    expect(editor.saveLiveMatchPlayerStats).toHaveBeenCalledOnce();
+    expect(editor.savePlayerStats).toHaveBeenCalledOnce();
   });
 });

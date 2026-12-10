@@ -5,7 +5,8 @@ import { AppError, ExternalServiceError, MatchPreviewError, ParsingError } from 
 import { logger } from '../../shared/logger.js';
 import { safeStatValue, summarizeMatchStatsError, type MatchStatsSaveTrace } from '../../shared/matchStatsDiagnostics.js';
 import { config } from '../../shared/config.js';
-import { matchStatFields, type CurrentMatchStats, type ProposedMatchStats } from '../../domain/matchStatsPreview.js';
+import type { LiveMatchStatsSession } from '../../application/confirmMatchStats.js';
+import { matchStatFields, type ProposedMatchStats } from '../../domain/matchStatsPreview.js';
 import type { EditableMatchPlayer, MatchStatsTarget } from '../../domain/matchStatsConfirmation.js';
 import { alignmentTableRows, assertMatchScope, parseCurrentMatchStat, readMatchAlignment, resolveLiveMatchUrl } from '../parsers/matchAlignmentParser.js';
 import { TeamsParser } from '../parsers/teamsParser.js';
@@ -19,6 +20,7 @@ type MatchAlignment = ReturnType<typeof readMatchAlignment>;
 type AlignmentRow = MatchAlignment['rows'][number];
 interface OpenMatchAlignment {
   page: Page;
+  detailUrl: URL;
   openAlignment(): Promise<MatchAlignment>;
   openPlayer(alignment: MatchAlignment, row: AlignmentRow): Promise<{ editor: Locator; player: EditableMatchPlayer }>;
 }
@@ -413,7 +415,7 @@ export class GesdepClient {
     }
   }
 
-  private async withLiveMatchAlignment<T>(target: MatchStatsTarget, operation: (alignment: OpenMatchAlignment) => Promise<T>): Promise<T> {
+  private async openLiveMatch(target: MatchStatsTarget): Promise<OpenMatchAlignment> {
     const { teamId, matchId, season } = target;
     const teams = new TeamsParser().parse(await this.fetchTeamsHtml());
     const team = teams.find(item => item.id === teamId);
@@ -465,62 +467,81 @@ export class GesdepClient {
         return { editor, player: { editorPlayerId, rowHandler: row.handler, name: row.name, shirtNumber: row.shirtNumber,
           current: { minutes, goals, yellowCards, redCards } } };
       };
-      return await operation({ page, openAlignment, openPlayer });
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      logger.warn({ stage: 'liveAlignment', error: summarizeMatchStatsError(err) }, 'Gesdep live alignment failed');
-      throw new ExternalServiceError('No se pudo leer la alineación en vivo de Gesdep');
-    } finally {
+      return { page, detailUrl, openAlignment, openPlayer };
+    } catch (error) {
+      await this.closeLiveMatchPage(page);
+      throw error;
+    }
+  }
+
+  private async closeLiveMatchPage(page: Page) {
+    try {
       await page.close();
+    } catch (error) {
+      logger.warn({ stage: 'closeMatch', error: summarizeMatchStatsError(error) }, 'Gesdep match page close failed');
+    }
+  }
+
+  async withLiveMatch<T>(target: MatchStatsTarget, operation: (match: LiveMatchStatsSession) => Promise<T>): Promise<T> {
+    const match = await this.openLiveMatch(target);
+    try {
+      return await operation({
+        readAlignment: () => this.readOpenMatchAlignment(match),
+        readPlayerStats: async player => (await this.openExpectedPlayer(match, player)).player.current,
+        savePlayerStats: (player, proposed, trace) => this.saveMatchPlayerStats(match, player, proposed, trace)
+      });
+    } finally {
+      await this.closeLiveMatchPage(match.page);
     }
   }
 
   async readLiveMatchAlignment(teamId: string, matchId: string, season: string): Promise<EditableMatchPlayer[]> {
-    return this.withLiveMatchAlignment({ teamId, matchId, season }, async ({ openAlignment, openPlayer }) => {
-      let alignment = await openAlignment();
-      const { rows } = alignment;
-      const players: EditableMatchPlayer[] = [];
-      for (const [index, row] of rows.entries()) {
-        if (index > 0) {
-          // Return to the original read page without submitting or reloading a postback.
-          alignment = await openAlignment();
-          const currentRows = alignment.rows;
-          if (currentRows.length !== rows.length || currentRows.some((current, position) =>
-            current.handler !== rows[position].handler || current.name !== rows[position].name ||
-            current.shirtNumber !== rows[position].shirtNumber)) {
-            throw new ParsingError('La alineación cambió mientras se preparaba la vista previa');
-          }
+    try {
+      return await this.withLiveMatch({ teamId, matchId, season }, match => match.readAlignment());
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      logger.warn({ stage: 'liveAlignment', error: summarizeMatchStatsError(error) }, 'Gesdep live alignment failed');
+      throw new ExternalServiceError('No se pudo leer la alineación en vivo de Gesdep');
+    }
+  }
+
+  private async readOpenMatchAlignment({ openAlignment, openPlayer }: OpenMatchAlignment): Promise<EditableMatchPlayer[]> {
+    let alignment = await openAlignment();
+    const { rows } = alignment;
+    const players: EditableMatchPlayer[] = [];
+    for (const [index, row] of rows.entries()) {
+      if (index > 0) {
+        // Return to the original read page without submitting or reloading a postback.
+        alignment = await openAlignment();
+        const currentRows = alignment.rows;
+        if (currentRows.length !== rows.length || currentRows.some((current, position) =>
+          current.handler !== rows[position].handler || current.name !== rows[position].name ||
+          current.shirtNumber !== rows[position].shirtNumber)) {
+          throw new ParsingError('La alineación cambió mientras se preparaba la vista previa');
         }
-        const { player } = await openPlayer(alignment, row);
-        players.push(player);
       }
-      return players;
-    });
+      const { player } = await openPlayer(alignment, row);
+      players.push(player);
+    }
+    return players;
   }
 
-  private async withLiveMatchPlayer<T>(target: MatchStatsTarget, expected: EditableMatchPlayer,
-    operation: (page: Page, editor: Locator, current: CurrentMatchStats) => Promise<T>): Promise<T> {
-    return this.withLiveMatchAlignment(target, async ({ page, openAlignment, openPlayer }) => {
-      const alignment = await openAlignment();
-      const row = alignment.rows.find(row => row.handler === expected.rowHandler);
-      if (!row) throw new MatchPreviewError('ALIGNMENT_CHANGED', 'La fila validada ya no está en la alineación', 409);
-      const { editor, player } = await openPlayer(alignment, row);
-      if (player.editorPlayerId !== expected.editorPlayerId) {
-        throw new MatchPreviewError('ALIGNMENT_CHANGED', 'El editor corresponde a otro jugador de la alineación', 409);
-      }
-      return operation(page, editor, player.current);
-    });
+  private async openExpectedPlayer({ openAlignment, openPlayer }: OpenMatchAlignment, expected: EditableMatchPlayer) {
+    const alignment = await openAlignment();
+    const row = alignment.rows.find(row => row.handler === expected.rowHandler);
+    if (!row) throw new MatchPreviewError('ALIGNMENT_CHANGED', 'La fila validada ya no está en la alineación', 409);
+    const opened = await openPlayer(alignment, row);
+    if (opened.player.editorPlayerId !== expected.editorPlayerId) {
+      throw new MatchPreviewError('ALIGNMENT_CHANGED', 'El editor corresponde a otro jugador de la alineación', 409);
+    }
+    return opened;
   }
 
-  async readLiveMatchPlayerStats(target: MatchStatsTarget, player: EditableMatchPlayer): Promise<CurrentMatchStats> {
-    return this.withLiveMatchPlayer(target, player, async (_page, _editor, current) => current);
-  }
-
-  async saveLiveMatchPlayerStats(target: MatchStatsTarget, player: EditableMatchPlayer, proposed: ProposedMatchStats,
+  private async saveMatchPlayerStats(match: OpenMatchAlignment, player: EditableMatchPlayer, proposed: ProposedMatchStats,
     trace?: MatchStatsSaveTrace): Promise<void> {
     const fields = matchStatFields.filter(field => proposed[field] !== undefined);
     if (fields.length === 0) return;
-    const started = Date.now();
+    let started = Date.now();
     const details = () => ({ ...trace, elapsedMs: Date.now() - started });
     const logStage = (stage: string, extra: Record<string, unknown> = {}) =>
       logger.info({ ...details(), stage, ...extra }, 'Gesdep match save');
@@ -529,97 +550,91 @@ export class GesdepClient {
 
     let stage = 'openEditor';
     let fieldInProgress: typeof fields[number] | undefined;
-    let reportedFailure = false;
     let otherPathPostResponses = 0;
+    const { matchDetail } = selectors;
+    const saveButton: { matches?: number; enabled?: boolean } = {};
     try {
-      await this.withLiveMatchPlayer(target, player, async (page, editor, current) => {
-        const { matchDetail } = selectors;
-        const saveButton: { matches?: number; enabled?: boolean } = {};
+      const { page, detailUrl } = match;
+      const { editor, player: { current } } = await this.openExpectedPlayer(match, player);
+      logStage(stage);
+      started = Date.now();
+      stage = 'checkCurrent';
+      if (matchStatFields.some(field => current[field] !== player.current[field])) {
+        throw new MatchPreviewError('ALIGNMENT_CHANGED', 'Los valores del jugador cambiaron antes de guardar', 409);
+      }
+
+      for (const field of fields) {
+        fieldInProgress = field;
+        const control = editor.locator(matchDetail[field]);
+        stage = 'fillControl';
+        await control.fill(String(proposed[field]), { timeout: 10000 });
+        stage = 'controlRead';
+        const observed = parseCurrentMatchStat(await control.inputValue({ timeout: 10000 }));
+        const matchesProposal = observed === proposed[field];
+        logStage(stage, { field, selector: matchDetail[field], previous: safeStatValue(current[field]), requested: proposed[field],
+          observed: safeStatValue(observed), matchesProposal });
+        if (!matchesProposal) throw new ExternalServiceError('El control no contiene el valor propuesto');
+      }
+      fieldInProgress = undefined;
+
+      stage = 'saveButton';
+      const save = editor.locator(matchDetail.saveAndExit);
+      saveButton.matches = await save.count();
+      if (saveButton.matches !== 1) {
+        throw new ExternalServiceError('Se esperaba un único control Guardar y salir en el editor de alineación');
+      }
+      await save.waitFor({ state: 'visible', timeout: 10000 });
+      saveButton.enabled = await save.isEnabled({ timeout: 10000 });
+      if (!saveButton.enabled) throw new ExternalServiceError('El control Guardar y salir está deshabilitado');
+      logStage(stage, { editor: matchDetail.editor, selector: matchDetail.saveAndExit, located: true, ...saveButton });
+
+      const onDialog = (dialog: Dialog) => {
+        logStage('saveValidationDialog', { type: dialog.type(), category: validationCategory(dialog.message()) });
+        // Preserve Playwright's default dismissal when there is no listener.
+        void dialog.dismiss().catch(error => logFailure('dismissSaveDialog', error));
+      };
+      page.on('dialog', onDialog);
+      try {
+        const waiting = page.waitForResponse(candidate => {
+          const url = new URL(candidate.url());
+          if (candidate.request().method() !== 'POST' || url.origin !== detailUrl.origin) return false;
+          if (url.pathname.toLowerCase() === detailUrl.pathname.toLowerCase()) return true;
+          otherPathPostResponses++;
+          return false;
+        }, { timeout: 10000 }).then(response => ({ response }), error => ({ error }));
+
+        stage = 'saveClick';
+        await save.click({ timeout: 10000 });
+        logStage(stage);
+
+        stage = 'saveResponse';
+        const outcome = await waiting;
+        if ('error' in outcome) throw outcome.error;
+        const { response } = outcome;
+        logStage(stage, { httpStatus: response.status(), ok: response.ok(), otherPathPostResponses });
+        stage = 'finishSaveResponse';
+        const failure = await response.finished();
+        if (failure) throw failure;
+        if (!response.ok()) throw new ExternalServiceError('Gesdep devolvió un error al guardar');
+        logStage(stage);
+      } finally {
+        page.off('dialog', onDialog);
         try {
-          stage = 'checkCurrent';
-          if (matchStatFields.some(field => current[field] !== player.current[field])) {
-            throw new MatchPreviewError('ALIGNMENT_CHANGED', 'Los valores del jugador cambiaron antes de guardar', 409);
-          }
-
-          for (const field of fields) {
-            fieldInProgress = field;
-            const control = editor.locator(matchDetail[field]);
-            stage = 'fillControl';
-            await control.fill(String(proposed[field]), { timeout: 10000 });
-            stage = 'controlRead';
-            const observed = parseCurrentMatchStat(await control.inputValue({ timeout: 10000 }));
-            const matchesProposal = observed === proposed[field];
-            logStage(stage, { field, selector: matchDetail[field], previous: safeStatValue(current[field]), requested: proposed[field],
-              observed: safeStatValue(observed), matchesProposal });
-            if (!matchesProposal) throw new ExternalServiceError('El control no contiene el valor propuesto');
-          }
-          fieldInProgress = undefined;
-
-          stage = 'saveButton';
-          const save = editor.locator(matchDetail.saveAndExit);
-          saveButton.matches = await save.count();
-          if (saveButton.matches !== 1) {
-            throw new ExternalServiceError('Se esperaba un único control Guardar y salir en el editor de alineación');
-          }
-          await save.waitFor({ state: 'visible', timeout: 10000 });
-          saveButton.enabled = await save.isEnabled({ timeout: 10000 });
-          if (!saveButton.enabled) throw new ExternalServiceError('El control Guardar y salir está deshabilitado');
-          logStage(stage, { editor: matchDetail.editor, selector: matchDetail.saveAndExit, located: true, ...saveButton });
-
-          const onDialog = (dialog: Dialog) => {
-            logStage('saveValidationDialog', { type: dialog.type(), category: validationCategory(dialog.message()) });
-            // Preserve Playwright's default dismissal when there is no listener.
-            void dialog.dismiss().catch(error => logFailure('dismissSaveDialog', error));
-          };
-          page.on('dialog', onDialog);
-          try {
-            const detailUrl = new URL(page.url());
-            const waiting = page.waitForResponse(candidate => {
-              const url = new URL(candidate.url());
-              if (candidate.request().method() !== 'POST' || url.origin !== detailUrl.origin) return false;
-              if (url.pathname.toLowerCase() === detailUrl.pathname.toLowerCase()) return true;
-              otherPathPostResponses++;
-              return false;
-            }, { timeout: 10000 }).then(response => ({ response }), error => ({ error }));
-
-            stage = 'saveClick';
-            await save.click({ timeout: 10000 });
-            logStage(stage);
-
-            stage = 'saveResponse';
-            const outcome = await waiting;
-            if ('error' in outcome) throw outcome.error;
-            const { response } = outcome;
-            logStage(stage, { httpStatus: response.status(), ok: response.ok(), otherPathPostResponses });
-            stage = 'finishSaveResponse';
-            const failure = await response.finished();
-            if (failure) throw failure;
-            if (!response.ok()) throw new ExternalServiceError('Gesdep devolvió un error al guardar');
-            logStage(stage);
-          } finally {
-            page.off('dialog', onDialog);
-            try {
-              const [text, invalidControls] = await Promise.all([
-                page.locator(matchDetail.validationMessage).allTextContents(),
-                editor.locator(':is(input, select, textarea):invalid:visible').count()
-              ]);
-              const messages = text.filter(message => message.trim());
-              logStage('saveValidation', { visibleMessages: messages.length, invalidControls,
-                categories: [...new Set(messages.map(validationCategory))] });
-            } catch (error) {
-              logFailure('saveValidation', error);
-            }
-          }
-          stage = 'closeEditor';
+          const [text, invalidControls] = await Promise.all([
+            page.locator(matchDetail.validationMessage).allTextContents(),
+            editor.locator(':is(input, select, textarea):invalid:visible').count()
+          ]);
+          const messages = text.filter(message => message.trim());
+          logStage('saveValidation', { visibleMessages: messages.length, invalidControls,
+            categories: [...new Set(messages.map(validationCategory))] });
         } catch (error) {
-          logFailure(stage, error, { field: fieldInProgress, otherPathPostResponses,
-            ...(stage === 'saveButton' ? { editor: matchDetail.editor, selector: matchDetail.saveAndExit, ...saveButton } : {}) });
-          reportedFailure = true;
-          throw error;
+          logFailure('saveValidation', error);
         }
-      });
+      }
+      logStage('save');
     } catch (error) {
-      if (!reportedFailure) logFailure(stage, error);
+      logFailure(stage, error, { field: fieldInProgress, otherPathPostResponses,
+        ...(stage === 'saveButton' ? { editor: matchDetail.editor, selector: matchDetail.saveAndExit, ...saveButton } : {}) });
       throw error;
     }
   }
